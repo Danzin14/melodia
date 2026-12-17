@@ -141,7 +141,7 @@ struct Editor : juce::AudioProcessorEditor
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
-        if (e.eventComponent != &drag || juce::DragAndDropContainer::isDragAndDropActive()) return;
+                if (e.eventComponent != &drag) return;
         juce::MidiMessageSequence seq;
         const auto m = p.melody();
         for (int i = 0; i < 32; ++i)
