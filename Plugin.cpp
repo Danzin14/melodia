@@ -3,9 +3,9 @@
 #include <atomic>
 
 // Grade: 64 semicolcheias = 4 compassos
-struct Note { int pitch, start, len; };
-struct Song { std::array<Note, 64> mel {}; std::array<Note, 16> chord {}; int nm = 0, nc = 0; };
-struct Cfg  { int melSeed, chordSeed, key, scale, octave, sevenths, style; float density; };
+struct Note { int pitch = 0, start = 0, len = 0, vel = 75; };
+struct Song { std::array<Note, 64> mel {}; std::array<Note, 32> chord {}; int nm = 0, nc = 0; };
+struct Cfg  { int melSeed, chordSeed, key, scale, octave, sevenths, style, prog; float density; };
 
 static Song makeSong (const Cfg& c)
 {
@@ -23,10 +23,33 @@ static Song makeSong (const Cfg& c)
     Song s;
     juce::Random cr (c.chordSeed);
     const int p = cr.nextInt (4);
+    auto deg = [&] (int bar) { return c.prog >= 0 ? (c.prog >> (bar * 3)) & 7 : prog[c.style][p][bar]; };
     const int sevenths = c.style == 2 ? 1 : c.sevenths;
     for (int bar = 0; bar < 4; ++bar)
-        for (int v = 0; v < 3 + sevenths; ++v)
-            s.chord[(size_t) s.nc++] = { pitch (prog[c.style][p][bar] + 2 * v, 48), bar * 16, 16 };
+    {
+        const int root = deg (bar), at = bar * 16;
+        auto add = [&] (int n, int start, int len, int vel) { s.chord[(size_t) s.nc++] = { n, start, len, vel }; };
+        auto voiced = [&] (int d) { return 55 + (pitch (d, 48) - 55 + 120) % 12; };   // vozes juntas: conducao suave
+        const int bass = pitch (root, 36);
+        add (bass, at, 16, 85);
+        add (voiced (root + 4), at, 16, 62);
+        if (bar == 3 && sevenths != 0)        // suspensao que resolve: tensao e alivio
+        {
+            add (voiced (root + 3), at, 8, 70);
+            add (voiced (root + 2), at + 8, 8, 66);
+        }
+        else
+            add (voiced (root + 2), at, 16, 68);
+        if (sevenths != 0)
+        {
+            add (voiced (root + 6), at, 16, 58);
+            const int ninth = pitch (root + 8, 48);
+            if ((ninth - pitch (root, 48)) % 12 == 2) add (voiced (root + 8) + 12, at + 4, 12, 52);   // nona entra depois
+            else add (bass + 12, at, 16, 55);
+        }
+        else
+            add (voiced (root), at, 16, 60);
+    }
 
     juce::Random base (c.melSeed);
     const int r1 = base.nextInt (4), r2 = base.nextInt (4);
@@ -44,10 +67,19 @@ static Song makeSong (const Cfg& c)
             if (i % 8 == 0)                                          // tempo forte: nota do acorde
                 for (int off : { 0, 1, -1, 2, -2 })
                 {
-                    const int rel = (d + off - prog[c.style][p][bar] + 14) % 7;
+                    const int rel = (d + off - deg (bar) + 14) % 7;
                     if (rel == 0 || rel == 2 || rel == 4) { d += off; break; }
                 }
-            s.mel[(size_t) s.nm++] = { pitch (d, 60 + 12 * c.octave), bar * 16 + i, 1 };
+            const int vel = i % 8 == 0 ? 100 : 62 + r.nextInt (24);
+            // apojatura: nota de cima que resolve na nota do acorde
+            if (i == 8 && bar % 2 == 1 && s.nm < 62)
+            {
+                s.mel[(size_t) s.nm++] = { pitch (d + 1, 60 + 12 * c.octave), bar * 16 + i, 1, 96 };
+                s.mel[(size_t) s.nm++] = { pitch (d, 60 + 12 * c.octave), bar * 16 + i + 2, 1, 70 };
+                i += 3;
+                continue;
+            }
+            s.mel[(size_t) s.nm++] = { pitch (d, 60 + 12 * c.octave), bar * 16 + i, 1, vel };
         }
     }
     for (int i = 0; i < s.nm; ++i)
@@ -64,10 +96,11 @@ class Processor : public juce::AudioProcessor
 public:
     Processor() : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)) {}
 
-    std::atomic<int> melSeed { 1 }, chordSeed { 2 }, key { 7 }, scale { 0 }, octave { 0 }, sevenths { 0 }, chordsOn { 1 }, step { -1 },
+    std::atomic<int> melSeed { 1 }, chordSeed { 2 }, key { 7 }, scale { 0 }, octave { 0 }, sevenths { 1 }, chordsOn { 1 }, step { -1 },
                      style { 0 }, autoInt { 1 }, sound { 0 };
     std::atomic<double> tempo { 140.0 };
     std::atomic<float> volume { 1.0f };
+    std::atomic<int> customProg { -1 };
     std::atomic<float> density { 0.75f };
     // automático: BPM acima do típico do estilo = menos notas; abaixo = mais notas
     float intensity() const
@@ -77,7 +110,7 @@ public:
         const int st = style;
         return juce::jlimit (0.35f, 0.95f, base[st] + (typical[st] - (float) tempo.load()) / typical[st] * 0.6f);
     }
-    Song song() const { return makeSong ({ melSeed, chordSeed, key, scale, octave, sevenths, style, intensity() }); }
+    Song song() const { return makeSong ({ melSeed, chordSeed, key, scale, octave, sevenths, style, customProg, intensity() }); }
 
     void prepareToPlay (double r, int) override { rate = r; last = -1; held.fill (false); level.fill (0); phase.fill (0); }
     void releaseResources() override {}
@@ -104,9 +137,10 @@ public:
             if (now != last)
             {
                 std::array<bool, 128> want {}, hit {};
+                std::array<int, 128> vel {};
                 auto scan = [&] (const Note& n)
                 {
-                    if (now >= n.start && now < n.start + n.len) want[(size_t) n.pitch] = true;
+                    if (now >= n.start && now < n.start + n.len) { want[(size_t) n.pitch] = true; vel[(size_t) n.pitch] = n.vel; }
                     if (now == n.start) hit[(size_t) n.pitch] = true;
                 };
                 for (int k = 0; k < s.nm; ++k) scan (s.mel[(size_t) k]);
@@ -114,7 +148,7 @@ public:
                 for (size_t n = 0; n < 128; ++n)
                 {
                     if (held[n] && (! want[n] || hit[n])) { midi.addEvent (juce::MidiMessage::noteOff (1, (int) n), i); held[n] = false; }
-                    if (want[n] && ! held[n]) { midi.addEvent (juce::MidiMessage::noteOn (1, (int) n, 0.75f), i); held[n] = true; age[n] = 0; }
+                    if (want[n] && ! held[n]) { midi.addEvent (juce::MidiMessage::noteOn (1, (int) n, (juce::uint8) vel[n]), i); held[n] = true; gain[n] = (float) vel[n] / 80.0f; age[n] = 0; }
                 }
                 last = now; step = now;
             }
@@ -134,7 +168,7 @@ public:
                 else if (snd == 1) v = std::sin (w + 2.0 * std::exp (-4.0 * t) * std::sin (3.5 * w)) * std::exp (-1.5 * t);      // sino
                 else if (snd == 2) v = (std::sin (w) + std::sin (w * 1.005) + 0.3 * std::sin (w * 2.0)) * 0.5;                    // pad
                 else               v = std::sin (w + 0.3 * std::sin (two * 5.0 * t)) + 0.1 * std::sin (3 * w);                    // flauta
-                out += (float) v * level[n] * 0.08f;
+                out += (float) v * level[n] * gain[n] * 0.07f;
             }
             for (int ch = 0; ch < audio.getNumChannels(); ++ch) audio.setSample (ch, i, out * volume.load());
         }
@@ -156,7 +190,7 @@ public:
     {
         juce::MemoryOutputStream o (data, false);
         for (int v : { melSeed.load(), chordSeed.load(), key.load(), scale.load(), octave.load(), sevenths.load(), chordsOn.load() }) o.writeInt (v);
-        o.writeFloat (density); o.writeInt (style); o.writeInt (autoInt); o.writeInt (sound);
+        o.writeFloat (density); o.writeInt (style); o.writeInt (autoInt); o.writeInt (sound); o.writeInt (customProg);
     }
     void setStateInformation (const void* data, int size) override
     {
@@ -169,13 +203,14 @@ public:
         if (in.getNumBytesRemaining() >= 12)
         {
             style = juce::jlimit (0, 2, in.readInt()); autoInt = in.readInt(); sound = juce::jlimit (0, 3, in.readInt());
+            if (in.getNumBytesRemaining() >= 4) customProg = in.readInt();
         }
     }
 
 private:
     double rate = 44100; int last = -1;
     std::array<bool, 128> held {};
-    std::array<float, 128> level {};
+    std::array<float, 128> level {}, gain {};
     std::array<double, 128> phase {}, age {};
 };
 
@@ -228,9 +263,99 @@ struct Editor : juce::AudioProcessorEditor, private juce::Timer
     juce::ToggleButton autoInt { "Auto (BPM)" };
     juce::TextButton save { "Salvar favorito" };
     juce::Slider density;
-    juce::ToggleButton sevenths { "Acordes com 7a" }, chordsOn { "Tocar acordes" };
+    juce::ToggleButton sevenths { "Acordes cheios" }, chordsOn { "Tocar acordes" };
     juce::TextButton newMel { "GERAR" }, newChords { "NOVOS ACORDES" },
                      dragMel { "Arrastar melodia" }, dragChords { "Arrastar acordes" };
+
+    juce::TextEditor log, input, apiKey;
+    juce::TextButton send { "Enviar" };
+    juce::Array<juce::var> history;
+    juce::ThreadPool pool { 1 };
+
+    static juce::File keyFile() { return favFile().getSiblingFile ("chave.txt"); }
+    static juce::var message (const juce::String& role, const juce::String& text)
+    {
+        auto* o = new juce::DynamicObject();
+        o->setProperty ("role", role); o->setProperty ("content", text);
+        return juce::var (o);
+    }
+    void say (const juce::String& t) { log.moveCaretToEnd(); log.insertTextAtCaret (t + "\n\n"); }
+
+    void ask()
+    {
+        const auto text = input.getText().trim(), key_ = apiKey.getText().trim();
+        if (text.isEmpty() || ! send.isEnabled()) return;
+        if (key_.isEmpty()) { say ("Cole sua chave da API no campo de cima."); return; }
+        favFile().getParentDirectory().createDirectory();
+        keyFile().replaceWithText (key_);
+        say ("Voce: " + text); input.clear(); send.setEnabled (false);
+        history.add (message ("user", text));
+        while (history.size() > 11) history.removeRange (0, 2);
+
+        auto* body = new juce::DynamicObject();
+        body->setProperty ("model", "claude-haiku-5-5");
+        body->setProperty ("max_tokens", 500);
+        body->setProperty ("system", juce::String (
+            "Voce ajuda a criar melodias num plugin. Responda SOMENTE com um JSON: "
+            "{\"resposta\":\"texto curto em portugues\",\"estilo\":0-2 (trap,drill,rnb),\"escala\":0-3 (menor harmonica,menor natural,frigia,maior),"
+            "\"tom\":0-11 (0=C),\"oitava\":-1 a 1,\"intensidade\":0.35-0.95,\"som\":0-3 (pluck,sino,pad,flauta),"
+            "\"progressao\":[4 graus de 0 a 6],\"nova_melodia\":true/false}. Escolha a progressao pelo sentimento pedido. Ajustes atuais: ")
+            + "estilo=" + juce::String (p.style.load()) + " escala=" + juce::String (p.scale.load()) + " tom=" + juce::String (p.key.load())
+            + " intensidade=" + juce::String (p.intensity()));
+        body->setProperty ("messages", history);
+        const auto json = juce::JSON::toString (juce::var (body));
+        juce::Component::SafePointer<Editor> safe (this);
+        pool.addJob ([safe, json, key_]
+        {
+            int status = 0;
+            auto stream = juce::URL ("https://api.anthropic.com/v1/messages").withPOSTData (json).createInputStream (
+                juce::URL::InputStreamOptions (juce::URL::ParameterHandling::inAddress)
+                    .withExtraHeaders ("content-type: application/json\r\nanthropic-version: 2023-06-01\r\nx-api-key: " + key_)
+                    .withConnectionTimeoutMs (20000).withStatusCode (&status));
+            const auto answer = stream != nullptr ? stream->readEntireStreamAsString() : juce::String();
+            juce::MessageManager::callAsync ([safe, answer, status] { if (safe != nullptr) safe->apply (answer, status); });
+        });
+    }
+
+    void apply (const juce::String& answer, int status)
+    {
+        send.setEnabled (true);
+        juce::String text;
+        const auto root = juce::JSON::parse (answer);
+        if (auto* blocks = root["content"].getArray())
+            for (auto& blk : *blocks)
+                if (blk["type"].toString() == "text") text << blk["text"].toString();
+        if (status != 200 || text.isEmpty())
+        {
+            history.removeLast();
+            say ("Erro " + juce::String (status) + ": " + root["error"]["message"].toString());
+            return;
+        }
+        history.add (message ("assistant", text));
+        const auto j = juce::JSON::parse (text.fromFirstOccurrenceOf ("{", true, false).upToLastOccurrenceOf ("}", true, false));
+        if (! j.isObject()) { say ("IA: " + text); return; }
+        auto pick = [&] (const char* name, int lo, int hi, int now) { return j.hasProperty (name) ? juce::jlimit (lo, hi, (int) j[name]) : now; };
+        style.setSelectedId (pick ("estilo", 0, 2, p.style) + 1);
+        scale.setSelectedId (pick ("escala", 0, 3, p.scale) + 1);
+        key.setSelectedId (pick ("tom", 0, 11, p.key) + 1);
+        octave.setSelectedId (pick ("oitava", -1, 1, p.octave) + 2);
+        sound.setSelectedId (pick ("som", 0, 3, p.sound) + 1);
+        if (j.hasProperty ("intensidade"))
+        {
+            p.density = juce::jlimit (0.35f, 0.95f, (float) j["intensidade"]);
+            p.autoInt = 0; autoInt.setToggleState (false, juce::dontSendNotification);
+            density.setValue (p.density, juce::dontSendNotification);
+        }
+        if (auto* pr = j["progressao"].getArray())
+            if (pr->size() == 4)
+            {
+                int packed = 0;
+                for (int i = 0; i < 4; ++i) packed |= juce::jlimit (0, 6, (int) (*pr)[i]) << (i * 3);
+                p.customProg = packed;
+            }
+        if ((bool) j["nova_melodia"]) newMel.onClick();
+        say ("IA: " + j["resposta"].toString());
+    }
 
     Editor (Processor& proc) : AudioProcessorEditor (proc), p (proc)
     {
@@ -262,7 +387,7 @@ struct Editor : juce::AudioProcessorEditor, private juce::Timer
         sevenths.onClick = [this] { p.sevenths = sevenths.getToggleState() ? 1 : 0; };
         chordsOn.onClick = [this] { p.chordsOn = chordsOn.getToggleState() ? 1 : 0; };
         newMel.onClick = [this] { p.melSeed = juce::Random::getSystemRandom().nextInt (1000000); };
-        newChords.onClick = [this] { p.chordSeed = juce::Random::getSystemRandom().nextInt (1000000); };
+        newChords.onClick = [this] { p.customProg = -1; p.chordSeed = juce::Random::getSystemRandom().nextInt (1000000); };
         volume.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
         volume.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
         volume.setRange (0.0, 1.0); volume.setValue (p.volume.load());
@@ -281,10 +406,24 @@ struct Editor : juce::AudioProcessorEditor, private juce::Timer
         for (auto* c : std::initializer_list<juce::Component*> { &key, &scale, &octave, &density, &sevenths, &chordsOn,
                                                                 &newMel, &newChords, &dragMel, &dragChords })
             addAndMakeVisible (c);
-        setSize (900, 600);
+        log.setMultiLine (true); log.setReadOnly (true);
+        input.setTextToShowWhenEmpty ("Ex: quero algo triste e lento", juce::Colours::grey);
+        apiKey.setTextToShowWhenEmpty ("Chave da API (sk-ant-...)", juce::Colours::grey);
+        apiKey.setPasswordCharacter ('*');
+        apiKey.setText (keyFile().loadFileAsString().trim(), false);
+        for (auto* t : { &log, &input, &apiKey })
+        {
+            t->setColour (juce::TextEditor::backgroundColourId, panel);
+            t->setColour (juce::TextEditor::textColourId, juce::Colours::white);
+            addAndMakeVisible (*t);
+        }
+        addAndMakeVisible (send);
+        send.onClick = [this] { ask(); };
+        input.onReturnKey = [this] { ask(); };
+        setSize (1200, 600);
         startTimerHz (30);
     }
-    ~Editor() override { setLookAndFeel (nullptr); }
+    ~Editor() override { pool.removeAllJobs (true, 30000); setLookAndFeel (nullptr); }
     void timerCallback() override
     {
         density.setEnabled (p.autoInt == 0);
@@ -317,6 +456,7 @@ struct Editor : juce::AudioProcessorEditor, private juce::Timer
         for (int x : { p.melSeed.load(), p.chordSeed.load(), p.key.load(), p.scale.load(), p.octave.load(),
                        p.sevenths.load(), p.style.load(), p.sound.load() }) v.add (juce::String (x));
         v.add (juce::String (p.intensity()));
+        v.add (juce::String (p.customProg.load()));
         auto all = readFavs();
         all.add (v.joinIntoString (";"));
         favFile().getParentDirectory().createDirectory();
@@ -328,6 +468,7 @@ struct Editor : juce::AudioProcessorEditor, private juce::Timer
         if (index < 0 || index >= all.size()) return;
         const auto v = juce::StringArray::fromTokens (all[index], ";", "");
         if (v.size() < 9) return;
+        p.customProg = v.size() > 9 ? v[9].getIntValue() : -1;
         p.melSeed = v[0].getIntValue(); p.chordSeed = v[1].getIntValue();
         p.density = v[8].getFloatValue(); p.autoInt = 0;   // mantém a melodia igual em qualquer BPM
         key.setSelectedId (v[2].getIntValue() + 1); scale.setSelectedId (v[3].getIntValue() + 1);
@@ -341,6 +482,9 @@ struct Editor : juce::AudioProcessorEditor, private juce::Timer
     void paint (juce::Graphics& g) override
     {
         g.fillAll (bg);
+        glowBox (g, { 900, 8, 292, 584 }, 0.1f);
+        g.setColour (neon); g.setFont (18.0f);
+        g.drawText ("CONVERSAR COM A IA", 912, 18, 268, 24, juce::Justification::centred);
         glowBox (g, { 8, 8, 884, 84 }, 0.1f);
         glowBox (g, { 8, 100, 196, 492 }, 0.1f);
         glowBox (g, { 212, 100, 680, 492 }, 0.1f);
@@ -401,6 +545,8 @@ struct Editor : juce::AudioProcessorEditor, private juce::Timer
         for (int i = 0; i < 5; ++i) left[i]->setBounds (24, 134 + i * 62, 164, 32);
         density.setBounds (20, 444, 172, 26); autoInt.setBounds (22, 474, 166, 26);
         sevenths.setBounds (22, 510, 166, 26); chordsOn.setBounds (22, 544, 166, 26);
+        apiKey.setBounds (912, 50, 268, 30); log.setBounds (912, 90, 268, 448);
+        input.setBounds (912, 548, 188, 34); send.setBounds (1104, 548, 76, 34);
         newMel.setBounds (370, 110, 260, 54); dice.setBounds (640, 110, 110, 54);
         newChords.setBounds (224, 538, 210, 44); dragMel.setBounds (449, 538, 210, 44); dragChords.setBounds (674, 538, 210, 44);
     }
@@ -414,7 +560,7 @@ struct Editor : juce::AudioProcessorEditor, private juce::Timer
         for (int i = 0; i < (mel ? s.nm : s.nc); ++i)
         {
             const Note n = mel ? s.mel[(size_t) i] : s.chord[(size_t) i];
-            seq.addEvent (juce::MidiMessage::noteOn (1, n.pitch, 0.75f), n.start * 240);
+            seq.addEvent (juce::MidiMessage::noteOn (1, n.pitch, (juce::uint8) n.vel), n.start * 240);
             seq.addEvent (juce::MidiMessage::noteOff (1, n.pitch), (n.start + n.len) * 240);
         }
         seq.sort(); seq.updateMatchedPairs();
