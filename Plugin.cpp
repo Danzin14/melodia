@@ -5,30 +5,37 @@
 // Grade: 64 semicolcheias = 4 compassos
 struct Note { int pitch, start, len; };
 struct Song { std::array<Note, 64> mel {}; std::array<Note, 16> chord {}; int nm = 0, nc = 0; };
-struct Cfg  { int melSeed, chordSeed, key, scale, octave, sevenths; float density; };
+struct Cfg  { int melSeed, chordSeed, key, scale, octave, sevenths, style; float density; };
 
 static Song makeSong (const Cfg& c)
 {
     static const int sc[4][7] = { {0,2,3,5,7,8,11}, {0,2,3,5,7,8,10}, {0,1,3,5,7,8,10}, {0,2,4,5,7,9,11} };
-    static const int prog[6][4] = { {0,5,2,6}, {0,3,4,0}, {0,5,3,4}, {0,0,5,4}, {0,6,5,4}, {0,3,5,4} };
-    static const char* rhythm[5] = { "x..x..x.x...x...", "x.....x.x.....x.", "x.x...x...x.x...",
-                                     "x..x..x...x..x..", "x...x.x.....x.xx" };
+    // 0 = Trap, 1 = Drill, 2 = R&B
+    static const int prog[3][4][4] = {
+        { {0,5,2,6}, {0,0,5,4}, {0,3,4,0}, {0,5,3,4} },
+        { {0,5,4,4}, {0,0,5,6}, {0,3,5,4}, {0,6,5,4} },
+        { {3,4,2,5}, {0,3,6,2}, {5,3,0,4}, {1,4,0,5} } };
+    static const char* rhythm[3][4] = {
+        { "x..x..x.x...x...", "x.....x.x.....x.", "x.x...x...x.x...", "x...x.x.....x.xx" },
+        { "x..x..x...x..x..", "x..x....x..x..x.", "x.....x..x..x...", "x..x..x.x..x.x.." },
+        { "x...x..x..x.....", "x.....x...x.x...", "..x.x...x..x....", "x..x....x.....x." } };
     auto pitch = [&] (int d, int base) { return base + c.key + 12 * (d / 7) + sc[c.scale][d % 7]; };
     Song s;
     juce::Random cr (c.chordSeed);
-    const int p = cr.nextInt (6);
+    const int p = cr.nextInt (4);
+    const int sevenths = c.style == 2 ? 1 : c.sevenths;
     for (int bar = 0; bar < 4; ++bar)
-        for (int v = 0; v < 3 + c.sevenths; ++v)
-            s.chord[(size_t) s.nc++] = { pitch (prog[p][bar] + 2 * v, 48), bar * 16, 16 };
+        for (int v = 0; v < 3 + sevenths; ++v)
+            s.chord[(size_t) s.nc++] = { pitch (prog[c.style][p][bar] + 2 * v, 48), bar * 16, 16 };
 
     juce::Random base (c.melSeed);
-    const int r1 = base.nextInt (5), r2 = base.nextInt (5);
+    const int r1 = base.nextInt (4), r2 = base.nextInt (4);
     int d = 7;
     for (int bar = 0; bar < 4; ++bar)
     {
         juce::Random r (c.melSeed + (bar == 2 ? 0 : bar) * 7919);   // compasso 3 repete o motivo do 1
         if (bar == 2) d = 7;
-        const char* pat = rhythm[bar % 2 == 0 ? r1 : r2];
+        const char* pat = rhythm[c.style][bar % 2 == 0 ? r1 : r2];
         for (int i = 0; i < 16; ++i)
         {
             const bool keep = r.nextFloat() < c.density, extra = r.nextFloat() < (c.density - 0.6f) * 0.6f;
@@ -37,7 +44,7 @@ static Song makeSong (const Cfg& c)
             if (i % 8 == 0)                                          // tempo forte: nota do acorde
                 for (int off : { 0, 1, -1, 2, -2 })
                 {
-                    const int rel = (d + off - prog[p][bar] + 14) % 7;
+                    const int rel = (d + off - prog[c.style][p][bar] + 14) % 7;
                     if (rel == 0 || rel == 2 || rel == 4) { d += off; break; }
                 }
             s.mel[(size_t) s.nm++] = { pitch (d, 60 + 12 * c.octave), bar * 16 + i, 1 };
@@ -57,9 +64,20 @@ class Processor : public juce::AudioProcessor
 public:
     Processor() : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)) {}
 
-    std::atomic<int> melSeed { 1 }, chordSeed { 2 }, key { 7 }, scale { 0 }, octave { 0 }, sevenths { 0 }, chordsOn { 1 }, step { -1 };
+    std::atomic<int> melSeed { 1 }, chordSeed { 2 }, key { 7 }, scale { 0 }, octave { 0 }, sevenths { 0 }, chordsOn { 1 }, step { -1 },
+                     style { 0 }, autoInt { 1 }, sound { 0 };
+    std::atomic<double> tempo { 140.0 };
+    std::atomic<float> volume { 1.0f };
     std::atomic<float> density { 0.75f };
-    Song song() const { return makeSong ({ melSeed, chordSeed, key, scale, octave, sevenths, density }); }
+    // automático: BPM acima do típico do estilo = menos notas; abaixo = mais notas
+    float intensity() const
+    {
+        if (autoInt == 0) return density;
+        const float base[3] = { 0.75f, 0.70f, 0.60f }, typical[3] = { 140.0f, 142.0f, 90.0f };
+        const int st = style;
+        return juce::jlimit (0.35f, 0.95f, base[st] + (typical[st] - (float) tempo.load()) / typical[st] * 0.6f);
+    }
+    Song song() const { return makeSong ({ melSeed, chordSeed, key, scale, octave, sevenths, style, intensity() }); }
 
     void prepareToPlay (double r, int) override { rate = r; last = -1; held.fill (false); level.fill (0); phase.fill (0); }
     void releaseResources() override {}
@@ -76,6 +94,7 @@ public:
                 ppq = pos->getPpqPosition().orFallback (0.0);
                 bpm = pos->getBpm().orFallback (140.0);
             }
+        tempo = bpm;
         const auto s = song();
         const bool chords = chordsOn != 0;
         for (int i = 0; i < audio.getNumSamples(); ++i)
@@ -95,7 +114,7 @@ public:
                 for (size_t n = 0; n < 128; ++n)
                 {
                     if (held[n] && (! want[n] || hit[n])) { midi.addEvent (juce::MidiMessage::noteOff (1, (int) n), i); held[n] = false; }
-                    if (want[n] && ! held[n]) { midi.addEvent (juce::MidiMessage::noteOn (1, (int) n, 0.75f), i); held[n] = true; }
+                    if (want[n] && ! held[n]) { midi.addEvent (juce::MidiMessage::noteOn (1, (int) n, 0.75f), i); held[n] = true; age[n] = 0; }
                 }
                 last = now; step = now;
             }
@@ -103,11 +122,21 @@ public:
             for (size_t n = 0; n < 128; ++n)
             {
                 if (! held[n] && level[n] < 0.001f) continue;
-                level[n] += ((held[n] ? 1.0f : 0.0f) - level[n]) * (held[n] ? 0.004f : 0.0008f);
-                phase[n] = std::fmod (phase[n] + juce::MidiMessage::getMidiNoteInHertz ((int) n) / rate, 1.0);
-                out += (float) std::sin (phase[n] * juce::MathConstants<double>::twoPi) * level[n] * 0.1f;
+                const int snd = sound;
+                const float attack = snd == 2 ? 0.0002f : snd == 3 ? 0.001f : 0.01f;
+                level[n] += ((held[n] ? 1.0f : 0.0f) - level[n]) * (held[n] ? attack : 0.0004f);
+                const double t = age[n]++ / rate, two = juce::MathConstants<double>::twoPi;
+                phase[n] += juce::MidiMessage::getMidiNoteInHertz ((int) n) / rate;
+                if (phase[n] >= 1000.0) phase[n] -= 1000.0;
+                const double w = two * phase[n];
+                double v;
+                if (snd == 0)      v = (std::sin (w) + 0.4 * std::sin (2 * w) + 0.2 * std::sin (3 * w)) * std::exp (-3.0 * t);   // pluck
+                else if (snd == 1) v = std::sin (w + 2.0 * std::exp (-4.0 * t) * std::sin (3.5 * w)) * std::exp (-1.5 * t);      // sino
+                else if (snd == 2) v = (std::sin (w) + std::sin (w * 1.005) + 0.3 * std::sin (w * 2.0)) * 0.5;                    // pad
+                else               v = std::sin (w + 0.3 * std::sin (two * 5.0 * t)) + 0.1 * std::sin (3 * w);                    // flauta
+                out += (float) v * level[n] * 0.08f;
             }
-            for (int ch = 0; ch < audio.getNumChannels(); ++ch) audio.setSample (ch, i, out);
+            for (int ch = 0; ch < audio.getNumChannels(); ++ch) audio.setSample (ch, i, out * volume.load());
         }
     }
 
@@ -127,7 +156,7 @@ public:
     {
         juce::MemoryOutputStream o (data, false);
         for (int v : { melSeed.load(), chordSeed.load(), key.load(), scale.load(), octave.load(), sevenths.load(), chordsOn.load() }) o.writeInt (v);
-        o.writeFloat (density);
+        o.writeFloat (density); o.writeInt (style); o.writeInt (autoInt); o.writeInt (sound);
     }
     void setStateInformation (const void* data, int size) override
     {
@@ -137,38 +166,90 @@ public:
         key = juce::jlimit (0, 11, in.readInt()); scale = juce::jlimit (0, 3, in.readInt());
         octave = juce::jlimit (-1, 1, in.readInt()); sevenths = juce::jlimit (0, 1, in.readInt());
         chordsOn = in.readInt(); density = in.readFloat();
+        if (in.getNumBytesRemaining() >= 12)
+        {
+            style = juce::jlimit (0, 2, in.readInt()); autoInt = in.readInt(); sound = juce::jlimit (0, 3, in.readInt());
+        }
     }
 
 private:
     double rate = 44100; int last = -1;
     std::array<bool, 128> held {};
     std::array<float, 128> level {};
-    std::array<double, 128> phase {};
+    std::array<double, 128> phase {}, age {};
 };
 
-static const juce::Colour bg (0xff121018), panel (0xff1e1b29), accent (0xff9b6bff), gold (0xffffb454);
+static const juce::Colour bg (0xff020817), panel (0xff06132b), accent (0xff007bff), neon (0xff00d5ff);
+
+static void glowBox (juce::Graphics& g, juce::Rectangle<float> r, float strength)
+{
+    g.setColour (panel); g.fillRoundedRectangle (r, 8.0f);
+    for (int i = 3; i > 0; --i)
+    {
+        g.setColour (accent.withAlpha (strength * 0.12f));
+        g.drawRoundedRectangle (r, 8.0f, (float) i * 2.5f);
+    }
+    g.setColour (accent.withAlpha (0.35f + strength * 0.5f));
+    g.drawRoundedRectangle (r, 8.0f, 1.0f);
+}
+
+struct NeonLook : juce::LookAndFeel_V4
+{
+    NeonLook()
+    {
+        setColour (juce::ComboBox::backgroundColourId, panel);
+        setColour (juce::ComboBox::outlineColourId, accent.withAlpha (0.6f));
+        setColour (juce::ComboBox::textColourId, neon);
+        setColour (juce::ComboBox::arrowColourId, neon);
+        setColour (juce::PopupMenu::backgroundColourId, panel);
+        setColour (juce::PopupMenu::highlightedBackgroundColourId, accent);
+        setColour (juce::TextButton::textColourOffId, neon);
+        setColour (juce::ToggleButton::textColourId, neon);
+        setColour (juce::ToggleButton::tickColourId, neon);
+        setColour (juce::Slider::thumbColourId, neon);
+        setColour (juce::Slider::trackColourId, accent);
+        setColour (juce::Slider::rotarySliderFillColourId, neon);
+        setColour (juce::Slider::rotarySliderOutlineColourId, panel.brighter (0.2f));
+    }
+    void drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour&, bool over, bool down) override
+    {
+        const bool main = b.getButtonText() == "GERAR";
+        glowBox (g, b.getLocalBounds().toFloat().reduced (3.0f), down ? 1.0f : over ? 0.8f : main ? 0.7f : 0.15f);
+    }
+};
 
 struct Editor : juce::AudioProcessorEditor, private juce::Timer
 {
     Processor& p;
-    juce::LookAndFeel_V4 look;
-    juce::ComboBox key, scale, octave;
+    NeonLook look;
+    juce::Slider volume;
+    juce::TextButton dice { "SORTEAR" }, prev { "<" }, next { ">" };
+    juce::ComboBox key, scale, octave, style, sound, favs;
+    juce::ToggleButton autoInt { "Auto (BPM)" };
+    juce::TextButton save { "Salvar favorito" };
     juce::Slider density;
     juce::ToggleButton sevenths { "Acordes com 7a" }, chordsOn { "Tocar acordes" };
-    juce::TextButton newMel { "NOVA MELODIA" }, newChords { "NOVOS ACORDES" },
+    juce::TextButton newMel { "GERAR" }, newChords { "NOVOS ACORDES" },
                      dragMel { "Arrastar melodia" }, dragChords { "Arrastar acordes" };
 
     Editor (Processor& proc) : AudioProcessorEditor (proc), p (proc)
     {
-        look.setColour (juce::TextButton::buttonColourId, panel);
-        look.setColour (juce::ComboBox::backgroundColourId, panel);
-        look.setColour (juce::PopupMenu::backgroundColourId, panel);
-        look.setColour (juce::Slider::thumbColourId, accent);
-        look.setColour (juce::Slider::trackColourId, accent);
         setLookAndFeel (&look);
         key.addItemList ({ "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" }, 1);
         scale.addItemList ({ "Menor harmonica", "Menor natural", "Frigia", "Maior" }, 1);
         octave.addItemList ({ "Oitava grave", "Oitava media", "Oitava aguda" }, 1);
+        style.addItemList ({ "Trap", "Drill", "R&B" }, 1);
+        sound.addItemList ({ "Pluck", "Sino", "Pad", "Flauta" }, 1);
+        style.setSelectedId (p.style + 1); sound.setSelectedId (p.sound + 1);
+        style.onChange = [this] { p.style = style.getSelectedId() - 1; };
+        sound.onChange = [this] { p.sound = sound.getSelectedId() - 1; };
+        autoInt.setToggleState (p.autoInt != 0, juce::dontSendNotification);
+        autoInt.onClick = [this] { p.autoInt = autoInt.getToggleState() ? 1 : 0; };
+        save.onClick = [this] { saveFav(); };
+        favs.onChange = [this] { loadFav (favs.getSelectedId() - 1); };
+        refreshFavs();
+        for (auto* c : std::initializer_list<juce::Component*> { &style, &sound, &favs, &autoInt, &save })
+            addAndMakeVisible (c);
         key.setSelectedId (p.key + 1); scale.setSelectedId (p.scale + 1); octave.setSelectedId (p.octave + 2);
         density.setRange (0.3, 1.0); density.setValue (p.density);
         density.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
@@ -182,51 +263,146 @@ struct Editor : juce::AudioProcessorEditor, private juce::Timer
         chordsOn.onClick = [this] { p.chordsOn = chordsOn.getToggleState() ? 1 : 0; };
         newMel.onClick = [this] { p.melSeed = juce::Random::getSystemRandom().nextInt (1000000); };
         newChords.onClick = [this] { p.chordSeed = juce::Random::getSystemRandom().nextInt (1000000); };
-        newMel.setColour (juce::TextButton::buttonColourId, accent);
-        newChords.setColour (juce::TextButton::buttonColourId, accent.darker (0.5f));
+        volume.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+        volume.setTextBoxStyle (juce::Slider::NoTextBox, true, 0, 0);
+        volume.setRange (0.0, 1.0); volume.setValue (p.volume.load());
+        volume.onValueChange = [this] { p.volume = (float) volume.getValue(); };
+        dice.onClick = [this] { newMel.onClick(); newChords.onClick(); };
+        auto move = [this] (int d)
+        {
+            const int n = favs.getNumItems();
+            if (n > 0) favs.setSelectedItemIndex ((juce::jmax (favs.getSelectedItemIndex(), d > 0 ? -1 : 0) + d + n) % n);
+        };
+        prev.onClick = [move] { move (-1); };
+        next.onClick = [move] { move (1); };
+        for (auto* c : std::initializer_list<juce::Component*> { &volume, &dice, &prev, &next })
+            addAndMakeVisible (c);
         dragMel.addMouseListener (this, false); dragChords.addMouseListener (this, false);
         for (auto* c : std::initializer_list<juce::Component*> { &key, &scale, &octave, &density, &sevenths, &chordsOn,
                                                                 &newMel, &newChords, &dragMel, &dragChords })
             addAndMakeVisible (c);
-        setSize (600, 440);
+        setSize (900, 600);
         startTimerHz (30);
     }
     ~Editor() override { setLookAndFeel (nullptr); }
-    void timerCallback() override { repaint(); }
+    void timerCallback() override
+    {
+        density.setEnabled (p.autoInt == 0);
+        if (p.autoInt != 0) density.setValue (p.intensity(), juce::dontSendNotification);
+        repaint();
+    }
+
+    static juce::File favFile()
+    {
+        return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory).getChildFile ("Melodia/favoritos.txt");
+    }
+    static juce::StringArray readFavs()
+    {
+        juce::StringArray a;
+        a.addLines (favFile().loadFileAsString());
+        a.removeEmptyStrings();
+        return a;
+    }
+    void refreshFavs()
+    {
+        favs.clear (juce::dontSendNotification);
+        const int n = readFavs().size();
+        for (int i = 0; i < n; ++i) favs.addItem ("Favorito " + juce::String (i + 1), i + 1);
+        favs.setTextWhenNothingSelected ("Meus favoritos");
+        favs.setTextWhenNoChoicesAvailable ("Nenhum salvo");
+    }
+    void saveFav()
+    {
+        juce::StringArray v;
+        for (int x : { p.melSeed.load(), p.chordSeed.load(), p.key.load(), p.scale.load(), p.octave.load(),
+                       p.sevenths.load(), p.style.load(), p.sound.load() }) v.add (juce::String (x));
+        v.add (juce::String (p.intensity()));
+        auto all = readFavs();
+        all.add (v.joinIntoString (";"));
+        favFile().getParentDirectory().createDirectory();
+        if (favFile().replaceWithText (all.joinIntoString ("\n"))) refreshFavs();
+    }
+    void loadFav (int index)
+    {
+        const auto all = readFavs();
+        if (index < 0 || index >= all.size()) return;
+        const auto v = juce::StringArray::fromTokens (all[index], ";", "");
+        if (v.size() < 9) return;
+        p.melSeed = v[0].getIntValue(); p.chordSeed = v[1].getIntValue();
+        p.density = v[8].getFloatValue(); p.autoInt = 0;   // mantém a melodia igual em qualquer BPM
+        key.setSelectedId (v[2].getIntValue() + 1); scale.setSelectedId (v[3].getIntValue() + 1);
+        octave.setSelectedId (v[4].getIntValue() + 2); style.setSelectedId (v[6].getIntValue() + 1);
+        sound.setSelectedId (v[7].getIntValue() + 1);
+        p.sevenths = v[5].getIntValue(); sevenths.setToggleState (p.sevenths != 0, juce::dontSendNotification);
+        autoInt.setToggleState (false, juce::dontSendNotification);
+        density.setValue (p.density, juce::dontSendNotification);
+    }
 
     void paint (juce::Graphics& g) override
     {
         g.fillAll (bg);
-        g.setColour (juce::Colours::white); g.setFont (26.0f);
-        g.drawText ("MELODIA", 20, 10, 200, 34, juce::Justification::left);
+        glowBox (g, { 8, 8, 884, 84 }, 0.1f);
+        glowBox (g, { 8, 100, 196, 492 }, 0.1f);
+        glowBox (g, { 212, 100, 680, 492 }, 0.1f);
+        g.setColour (neon); g.setFont (juce::Font (32.0f, juce::Font::bold));
+        g.drawText ("MELODY GENERATOR", 28, 20, 360, 38, juce::Justification::left);
         g.setFont (14.0f);
-        g.drawText ("Densidade", 20, 92, 90, 24, juce::Justification::left);
-        const juce::Rectangle<float> roll (20, 130, 560, 190);
-        g.setColour (panel); g.fillRoundedRectangle (roll, 8.0f);
-        g.setColour (juce::Colours::white.withAlpha (0.12f));
-        for (int b = 1; b < 4; ++b) g.fillRect (roll.getX() + b * 140.0f, roll.getY(), 1.0f, roll.getHeight());
+        g.drawText ("GERADOR DE MELODIAS", 28, 58, 300, 20, juce::Justification::left);
+        g.drawText ("PRESET", 420, 14, 260, 18, juce::Justification::centred);
+        g.drawText ("VOLUME", 800, 12, 80, 16, juce::Justification::centred);
+        const char* labels[] = { "ESTILO", "ESCALA", "TONALIDADE", "SOM", "OITAVA", "INTENSIDADE" };
+        for (int i = 0; i < 6; ++i) g.drawText (labels[i], 24, 114 + i * 62, 160, 18, juce::Justification::left);
+
         const auto s = p.song();
-        auto draw = [&] (const Note& n, juce::Colour col)
+        int lo = 127, hi = 0;
+        auto range = [&] (const Note& n) { lo = juce::jmin (lo, n.pitch); hi = juce::jmax (hi, n.pitch); };
+        for (int i = 0; i < s.nm; ++i) range (s.mel[(size_t) i]);
+        for (int i = 0; i < s.nc; ++i) range (s.chord[(size_t) i]);
+        lo -= 1; hi += 1;
+        const float top = 180, h = 340, left = 270, w = 608, row = h / (float) (hi - lo + 1), col = w / 64.0f;
+        glowBox (g, { 224, 172, 660, 356 }, 0.25f);
+        static const char* names[] = { "C","C#","D","D#","E","F","F#","G","G#","A","A#","B" };
+        g.setFont (juce::jmin (11.0f, row + 2));
+        for (int n = lo; n <= hi; ++n)
         {
-            const float y = juce::jmap ((float) n.pitch, 46.0f, 100.0f, roll.getBottom() - 8, roll.getY() + 4);
-            g.setColour (col);
-            g.fillRoundedRectangle (roll.getX() + n.start * 8.75f + 1, y, n.len * 8.75f - 2, 5.0f, 2.0f);
+            const float y = top + (float) (hi - n) * row;
+            const bool black = juce::MidiMessage::isMidiNoteBlack (n);
+            g.setColour (black ? bg : juce::Colour (0xff9fcfff));
+            g.fillRect (230.0f, y, 36.0f, row - 1);
+            g.setColour (black ? neon : bg);
+            if (n % 12 == 0) g.drawText (names[0] + juce::String (n / 12), 232, (int) y, 32, (int) row, juce::Justification::right);
+        }
+        for (int b = 0; b <= 16; ++b)
+        {
+            g.setColour (accent.withAlpha (b % 4 == 0 ? 0.45f : 0.15f));
+            g.fillRect (left + b * col * 4, top, 1.0f, h);
+        }
+        auto draw = [&] (const Note& n, juce::Colour c)
+        {
+            const juce::Rectangle<float> r (left + n.start * col + 1, top + (hi - n.pitch) * row + 1,
+                                            n.len * col - 2, juce::jmax (4.0f, row - 2));
+            g.setColour (c.withAlpha (0.25f)); g.fillRoundedRectangle (r.expanded (3.0f), 4.0f);
+            g.setColour (c); g.fillRoundedRectangle (r, 2.0f);
         };
-        for (int i = 0; i < s.nc; ++i) draw (s.chord[(size_t) i], accent.withAlpha (0.7f));
-        for (int i = 0; i < s.nm; ++i) draw (s.mel[(size_t) i], gold);
+        for (int i = 0; i < s.nc; ++i) draw (s.chord[(size_t) i], accent);
+        for (int i = 0; i < s.nm; ++i) draw (s.mel[(size_t) i], neon);
         if (p.step >= 0)
         {
-            g.setColour (juce::Colours::white.withAlpha (0.7f));
-            g.fillRect (roll.getX() + p.step * 8.75f, roll.getY(), 2.0f, roll.getHeight());
+            g.setColour (juce::Colours::white);
+            g.fillRect (left + p.step * col, top, 2.0f, h);
         }
     }
 
     void resized() override
     {
-        key.setBounds (20, 52, 80, 30); scale.setBounds (110, 52, 200, 30); octave.setBounds (320, 52, 140, 30);
-        density.setBounds (110, 92, 190, 24); sevenths.setBounds (310, 92, 140, 24); chordsOn.setBounds (450, 92, 130, 24);
-        newMel.setBounds (20, 332, 275, 46); newChords.setBounds (305, 332, 275, 46);
-        dragMel.setBounds (20, 386, 275, 36); dragChords.setBounds (305, 386, 275, 36);
+        prev.setBounds (420, 36, 40, 38); favs.setBounds (462, 39, 176, 32); next.setBounds (640, 36, 40, 38);
+        save.setBounds (686, 36, 110, 38); volume.setBounds (812, 30, 56, 56);
+        juce::Component* left[] = { &style, &scale, &key, &sound, &octave };
+        for (int i = 0; i < 5; ++i) left[i]->setBounds (24, 134 + i * 62, 164, 32);
+        density.setBounds (20, 444, 172, 26); autoInt.setBounds (22, 474, 166, 26);
+        sevenths.setBounds (22, 510, 166, 26); chordsOn.setBounds (22, 544, 166, 26);
+        newMel.setBounds (370, 110, 260, 54); dice.setBounds (640, 110, 110, 54);
+        newChords.setBounds (224, 538, 210, 44); dragMel.setBounds (449, 538, 210, 44); dragChords.setBounds (674, 538, 210, 44);
     }
 
     void mouseDrag (const juce::MouseEvent& e) override
